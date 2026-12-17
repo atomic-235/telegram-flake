@@ -4,7 +4,7 @@ A Telegram user-account CLI, built once by CI and published as a static
 `x86_64-linux` binary. Consumers fetch the release asset; nobody compiles Rust
 on `nixos-rebuild`.
 
-Subcommands: `me`, `chats`, `messages`, `search`, `send`, `digest`, `batch`,
+Subcommands: `login`, `me`, `chats`, `messages`, `search`, `send`, `digest`, `batch`,
 `download`, `contrarian-news`.
 
 ## Secrets
@@ -18,6 +18,15 @@ sops decrypt --output-type json secrets/telegram.yaml | telegram me
 
 Expected keys: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_SESSION_STRING`
 (Telethon `StringSession` format, imported directly).
+
+To create a new session string (for example for another device):
+
+```bash
+sops decrypt --output-type json secrets/telegram.yaml | telegram login
+```
+
+`login` reads the API id/hash from stdin, prompts for phone/code/2FA on
+`/dev/tty`, and prints `TELEGRAM_SESSION_STRING=…` for the new session.
 
 ## Channel map
 
@@ -51,5 +60,3 @@ connection.
 ## Known gaps
 
 - `topics` is a stub: the TL layer has no forum-topic types.
-- `relogin` is not implemented; sessions are created elsewhere and pasted into
-  the sops document.

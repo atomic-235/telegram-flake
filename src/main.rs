@@ -1,17 +1,19 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use chrono::{DateTime, Local, TimeZone};
 use clap::{Parser, Subcommand};
 use grammers_client::client::Client;
-use grammers_client::session::SessionData;
 use grammers_client::session::storages::MemorySession;
+use grammers_client::session::types::{DcOption, PeerId, PeerInfo, UpdateState, UpdatesState};
+use grammers_client::session::{BoxFuture, Session, SessionData};
 use grammers_client::tl;
-use grammers_client::SenderPool;
+use grammers_client::{SenderPool, SignInError};
 
 /// Telegram CLI. Secrets arrive as JSON on stdin, piped from `sops decrypt`.
 #[derive(Parser)]
@@ -27,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Log in a user account and print a new Telethon-format session string
+    Login,
     /// Show the current account
     Me,
     /// List dialogs
@@ -97,7 +101,7 @@ struct Secrets {
     session: String,
 }
 
-fn read_secrets() -> Result<Secrets> {
+fn read_stdin_json() -> Result<serde_json::Value> {
     let mut raw = String::new();
     std::io::stdin()
         .read_to_string(&mut raw)
@@ -105,24 +109,37 @@ fn read_secrets() -> Result<Secrets> {
     if raw.trim().is_empty() {
         bail!("no secrets on stdin: pipe `sops decrypt --output-type json <file>` into tg");
     }
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).context("parse secrets JSON from stdin")?;
+    serde_json::from_str(&raw).context("parse secrets JSON from stdin")
+}
 
-    let field = |key: &str| -> Option<String> {
-        match value.get(key) {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
-            _ => None,
-        }
-    };
+fn json_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    match value.get(key) {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
 
-    let api_id: i32 = field("TELEGRAM_API_ID")
+fn read_api_credentials() -> Result<(i32, String)> {
+    let value = read_stdin_json()?;
+    let api_id: i32 = json_field(&value, "TELEGRAM_API_ID")
         .ok_or_else(|| anyhow!("secrets document has no TELEGRAM_API_ID"))?
         .parse()
         .context("TELEGRAM_API_ID is not a number")?;
     let api_hash =
-        field("TELEGRAM_API_HASH").ok_or_else(|| anyhow!("no TELEGRAM_API_HASH"))?;
-    let session = field("TELEGRAM_SESSION_STRING")
+        json_field(&value, "TELEGRAM_API_HASH").ok_or_else(|| anyhow!("no TELEGRAM_API_HASH"))?;
+    Ok((api_id, api_hash))
+}
+
+fn read_secrets() -> Result<Secrets> {
+    let value = read_stdin_json()?;
+    let api_id: i32 = json_field(&value, "TELEGRAM_API_ID")
+        .ok_or_else(|| anyhow!("secrets document has no TELEGRAM_API_ID"))?
+        .parse()
+        .context("TELEGRAM_API_ID is not a number")?;
+    let api_hash =
+        json_field(&value, "TELEGRAM_API_HASH").ok_or_else(|| anyhow!("no TELEGRAM_API_HASH"))?;
+    let session = json_field(&value, "TELEGRAM_SESSION_STRING")
         .ok_or_else(|| anyhow!("no TELEGRAM_SESSION_STRING"))?;
 
     Ok(Secrets {
@@ -165,6 +182,217 @@ fn session_data_from_telethon(encoded: &str) -> Result<SessionData> {
     Ok(data)
 }
 
+#[derive(Debug)]
+struct SessionLockError;
+
+impl std::fmt::Display for SessionLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session lock poisoned")
+    }
+}
+
+impl std::error::Error for SessionLockError {}
+
+/// In-memory session that can be exported after login.
+struct SnapshotSession(Mutex<SessionData>);
+
+impl SnapshotSession {
+    fn new() -> Self {
+        Self(Mutex::new(SessionData::default()))
+    }
+
+    fn lock(
+        &self,
+    ) -> std::result::Result<std::sync::MutexGuard<'_, SessionData>, SessionLockError> {
+        self.0.lock().map_err(|_| SessionLockError)
+    }
+
+    fn telethon_string(&self) -> Result<String> {
+        let data = self.lock().map_err(|e| anyhow!("{e}"))?;
+        encode_telethon_session(&data)
+    }
+}
+
+impl Session for SnapshotSession {
+    type Error = SessionLockError;
+
+    fn home_dc_id(&self) -> std::result::Result<i32, Self::Error> {
+        Ok(self.lock()?.home_dc)
+    }
+
+    fn set_home_dc_id(&self, dc_id: i32) -> BoxFuture<'_, std::result::Result<(), Self::Error>> {
+        Box::pin(async move {
+            self.lock()?.home_dc = dc_id;
+            Ok(())
+        })
+    }
+
+    fn dc_option(&self, dc_id: i32) -> std::result::Result<Option<DcOption>, Self::Error> {
+        Ok(self.lock()?.dc_options.get(&dc_id).cloned())
+    }
+
+    fn set_dc_option(
+        &self,
+        dc_option: &DcOption,
+    ) -> BoxFuture<'_, std::result::Result<(), Self::Error>> {
+        let dc_option = dc_option.clone();
+        Box::pin(async move {
+            self.lock()?.dc_options.insert(dc_option.id, dc_option);
+            Ok(())
+        })
+    }
+
+    fn peer(
+        &self,
+        peer: PeerId,
+    ) -> BoxFuture<'_, std::result::Result<Option<PeerInfo>, Self::Error>> {
+        Box::pin(async move { Ok(self.lock()?.peer_infos.get(&peer).cloned()) })
+    }
+
+    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, std::result::Result<(), Self::Error>> {
+        Box::pin(async move {
+            self.lock()?
+                .peer_infos
+                .entry(peer.id())
+                .or_insert_with(|| peer.clone())
+                .extend_info(&peer);
+            Ok(())
+        })
+    }
+
+    fn updates_state(&self) -> BoxFuture<'_, std::result::Result<UpdatesState, Self::Error>> {
+        Box::pin(async move { Ok(self.lock()?.updates_state.clone()) })
+    }
+
+    fn set_update_state(
+        &self,
+        update: UpdateState,
+    ) -> BoxFuture<'_, std::result::Result<(), Self::Error>> {
+        Box::pin(async move {
+            let mut data = self.lock()?;
+            match update {
+                UpdateState::All(updates_state) => {
+                    data.updates_state = updates_state;
+                }
+                UpdateState::Primary { pts, date, seq } => {
+                    data.updates_state.pts = pts;
+                    data.updates_state.date = date;
+                    data.updates_state.seq = seq;
+                }
+                UpdateState::Secondary { qts } => {
+                    data.updates_state.qts = qts;
+                }
+                UpdateState::Channel { id, pts } => {
+                    data.updates_state.channels.retain(|c| c.id != id);
+                    data.updates_state
+                        .channels
+                        .push(grammers_client::session::types::ChannelState { id, pts });
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Encode a grammers session as Telethon's StringSession format.
+fn encode_telethon_session(data: &SessionData) -> Result<String> {
+    let dc = data.home_dc;
+    let option = data
+        .dc_options
+        .get(&dc)
+        .with_context(|| format!("session has no datacenter option for DC {dc}"))?;
+    let auth_key = option
+        .auth_key
+        .with_context(|| format!("session has no auth key for DC {dc}"))?;
+    let mut bytes = Vec::with_capacity(1 + 4 + 2 + 256);
+    bytes.push(u8::try_from(dc).context("datacenter id out of range")?);
+    bytes.extend_from_slice(&option.ipv4.ip().octets());
+    bytes.extend_from_slice(&option.ipv4.port().to_be_bytes());
+    bytes.extend_from_slice(&auth_key);
+    Ok(format!(
+        "1{}",
+        base64::engine::general_purpose::URL_SAFE.encode(bytes)
+    ))
+}
+
+fn read_tty_line(prompt: &str, hidden: bool) -> Result<String> {
+    let tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("open /dev/tty for login prompt")?;
+    let mut writer = tty.try_clone().context("clone /dev/tty")?;
+    write!(writer, "{prompt}").ok();
+    writer.flush().ok();
+
+    let fd = tty.as_raw_fd();
+    let restore = if hidden {
+        let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: fd is an open tty and term points to writable storage.
+        if unsafe { libc::tcgetattr(fd, term.as_mut_ptr()) } == 0 {
+            let old = unsafe { term.assume_init() };
+            let mut quiet = old;
+            quiet.c_lflag &= !libc::ECHO;
+            // SAFETY: same valid fd and termios pointer.
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &quiet);
+            }
+            Some(old)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut reader = std::io::BufReader::new(tty.try_clone().context("clone /dev/tty")?);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line);
+    if let Some(old) = restore {
+        // SAFETY: same valid fd and termios pointer.
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &old);
+        }
+        let _ = writer.write_all(b"\n");
+        let _ = writer.flush();
+    }
+    read.context("read login input from /dev/tty")?;
+    Ok(line.trim().to_string())
+}
+
+async fn login() -> Result<()> {
+    let (api_id, api_hash) = read_api_credentials()?;
+    let session = Arc::new(SnapshotSession::new());
+    let mut params = grammers_client::sender::ConnectionParams::default();
+    params.proxy_url = proxy_url();
+
+    let pool = SenderPool::with_configuration(Arc::clone(&session), api_id, params);
+    let client = Client::new(pool.handle);
+    tokio::spawn(pool.runner.run());
+
+    let phone = read_tty_line("Telegram phone (international format): ", false)?;
+    if phone.is_empty() {
+        bail!("phone number is required");
+    }
+    let token = client.request_login_code(&phone, &api_hash).await?;
+    let code = read_tty_line("Login code: ", false)?;
+    match client.sign_in(&token, code.trim()).await {
+        Ok(_) => {}
+        Err(SignInError::PasswordRequired(token)) => {
+            let hint = token.hint().unwrap_or("none");
+            let password = read_tty_line(&format!("2FA password (hint: {hint}): "), true)?;
+            client.check_password(token, password.as_bytes()).await?;
+        }
+        Err(SignInError::SignUpRequired) => {
+            bail!("this phone number has no Telegram account; sign up in an official client first")
+        }
+        Err(err) => return Err(anyhow!("telegram sign-in failed: {err}")),
+    }
+
+    let session_string = session.telethon_string()?;
+    println!("TELEGRAM_SESSION_STRING={session_string}");
+    Ok(())
+}
 
 /// v2rayA's plain socks port, used when it is listening. `TG_PROXY` overrides;
 /// `TG_PROXY=none` forces a direct connection.
@@ -244,7 +472,10 @@ async fn find_peer(
         return Ok(peer);
     }
     for peer in peers {
-        if peer.name().is_some_and(|name| name.eq_ignore_ascii_case(wanted)) {
+        if peer
+            .name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        {
             return Ok(peer.clone());
         }
     }
@@ -263,7 +494,6 @@ async fn peer_ref(
         Err(error) => bail!("peer {}: {error}", peer_name(peer)),
     }
 }
-
 
 async fn print_message(
     peers: &[grammers_client::peer::Peer],
@@ -328,6 +558,9 @@ async fn print_messages(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(&cli.command, Command::Login) {
+        return login().await;
+    }
     // Fail on a bad channel map before decrypting secrets or opening a session.
     let channels = match &cli.command {
         Command::ContrarianNews { .. } => Some(load_channels(cli.channels.as_ref())?),
@@ -339,6 +572,7 @@ async fn main() -> Result<()> {
     let peers = dialogs(&client).await?;
 
     match cli.command {
+        Command::Login => unreachable!("login handled before connecting"),
         Command::Me => {
             let me = client.get_me().await?;
             println!("Name:     {}", me.full_name());
@@ -400,7 +634,9 @@ async fn main() -> Result<()> {
         }
         Command::Send { chat, text } => {
             let peer = find_peer(&client, &peers, &chat).await?;
-            let message = client.send_message(peer_ref(&peer).await?, text.as_str()).await?;
+            let message = client
+                .send_message(peer_ref(&peer).await?, text.as_str())
+                .await?;
             println!("Sent: message ID {}", message.id());
         }
         Command::Topics { chat } => {
@@ -428,9 +664,7 @@ async fn main() -> Result<()> {
                 .trim()
                 .to_string();
                 if let Some(needle) = &needle {
-                    if !name.to_lowercase().contains(needle)
-                        && user.id.to_string() != *needle
-                    {
+                    if !name.to_lowercase().contains(needle) && user.id.to_string() != *needle {
                         continue;
                     }
                 }
@@ -477,7 +711,12 @@ async fn main() -> Result<()> {
             for (index, operation) in operations.iter().enumerate() {
                 println!();
                 println!("{}", "=".repeat(60));
-                println!("## [{}/{}] {}", index + 1, operations.len(), operation.label());
+                println!(
+                    "## [{}/{}] {}",
+                    index + 1,
+                    operations.len(),
+                    operation.label()
+                );
                 println!("{}", "=".repeat(60));
                 if let Err(error) = run_batch(&client, &peers, operation).await {
                     eprintln!("  (failed: {error})");
@@ -563,8 +802,8 @@ impl BatchOp {
 }
 
 fn load_batch(path: &std::path::Path) -> Result<Vec<BatchOp>> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("read batch spec {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("read batch spec {}", path.display()))?;
     let operations: Vec<BatchOp> = serde_json::from_str(&raw)
         .with_context(|| format!("{} is not a JSON array of operations", path.display()))?;
     if operations.is_empty() {
@@ -654,8 +893,6 @@ async fn run_batch(
     Ok(())
 }
 
-
-
 struct NewsItem {
     date: i64,
     channel: String,
@@ -674,9 +911,10 @@ fn parse_date(value: &Option<String>, fallback: DateTime<Local>) -> Result<DateT
             }
         }
         if let Ok(date) = chrono::NaiveDate::parse_from_str(value, layout) {
-            if let Some(local) = date.and_hms_opt(0, 0, 0).and_then(|dt| {
-                Local.from_local_datetime(&dt).single()
-            }) {
+            if let Some(local) = date
+                .and_hms_opt(0, 0, 0)
+                .and_then(|dt| Local.from_local_datetime(&dt).single())
+            {
                 return Ok(local);
             }
         }
@@ -809,4 +1047,48 @@ fn print_news(items: Vec<NewsItem>, format: &str, max_chars: usize, max_per_chan
 #[allow(dead_code)]
 fn _unused(mut writer: impl Write) {
     let _ = writer.write_all(b"");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telethon_session_round_trips_through_decoder() {
+        let mut data = SessionData::default();
+        data.home_dc = 2;
+        let option = data.dc_options.get_mut(&2).unwrap();
+        option.auth_key = Some([7u8; 256]);
+
+        let encoded = encode_telethon_session(&data).unwrap();
+        assert!(encoded.starts_with('1'));
+        let decoded = session_data_from_telethon(&encoded).unwrap();
+        assert_eq!(decoded.home_dc, 2);
+        assert_eq!(
+            decoded.dc_options.get(&2).unwrap().auth_key,
+            Some([7u8; 256])
+        );
+    }
+
+    #[test]
+    fn telethon_session_rejects_missing_auth_key() {
+        let data = SessionData::default();
+        let err = encode_telethon_session(&data).unwrap_err();
+        assert!(format!("{err:#}").contains("no auth key"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_session_records_home_dc_and_dc_option() {
+        let session = SnapshotSession::new();
+        assert_eq!(session.home_dc_id().unwrap(), 2);
+        session.set_home_dc_id(4).await.unwrap();
+        let mut option = session.dc_option(4).unwrap().unwrap();
+        option.auth_key = Some([9u8; 256]);
+        session.set_dc_option(&option).await.unwrap();
+        assert_eq!(session.home_dc_id().unwrap(), 4);
+        assert_eq!(
+            session.dc_option(4).unwrap().unwrap().auth_key,
+            Some([9u8; 256])
+        );
+    }
 }
